@@ -366,7 +366,7 @@ class ParquetDataRecorder(BaseDataRecorder):
                 and filepath.exists()
             ):
                 table = pq.read_table(filepath)
-                table = table.filter(pc.not_equal(table[TIME_FIELD.name], float(time)))
+                table = table.filter(pc.not_equal(table[TIME_FIELD.name], time))
                 pq.write_table(table, filepath, compression="snappy")
 
         if snapshot.num_rows > 0:
@@ -611,7 +611,9 @@ class SQLDataRecorder(BaseDataRecorder):
         if not self.metadata[name]["table_created"]:
             return self._to_dataframe(name, [])
 
-        schema = self.registry.datasets[name].schema.insert(0, TIME_FIELD)
+        schema = self.registry.datasets[name].schema.insert(
+            0, self.registry.datasets[name].time_field
+        )
         names = ", ".join(f'"{column}"' for column in schema.names)
         rows = self.conn.execute(f'SELECT {names} FROM "{name}"').fetchall()  # noqa: S608
         columns = list(zip(*rows)) if rows else [()] * len(schema)

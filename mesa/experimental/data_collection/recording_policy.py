@@ -70,12 +70,14 @@ class RecordingPolicy:
 
     def __post_init__(self):
         """Check the policy."""
-        if self._uses_dates():
-            return  # checked by resolve(), once the model is known
         check_time(self.interval, "interval")
         check_time(self.start_time, "start_time")
         if self.end_time is not None:
             check_time(self.end_time, "end_time", allow_inf=True)
+        if isinstance(self.interval, timedelta) or isinstance(
+            self.start_time, datetime
+        ):
+            return
         if not self.interval > 0:
             raise ValueError(f"interval must be > 0, got {self.interval}")
         if not self.start_time >= 0:
@@ -85,22 +87,15 @@ class RecordingPolicy:
                 f"end_time ({self.end_time}) must be > start_time ({self.start_time})"
             )
 
-    def _uses_dates(self):
-        return any(
-            isinstance(v, datetime | timedelta)
-            for v in (self.interval, self.start_time, self.end_time)
-        )
-
     def resolve(self, model):
-        """Return this policy with dates converted to model time."""
-        if not self._uses_dates():
+        """Fill in the start and step for a model that runs on dates."""
+        if not isinstance(model.time, datetime):
             return self
-        return replace(
-            self,
-            interval=model._to_time(self.interval),
-            start_time=model._to_time(self.start_time),
-            end_time=model._to_time(self.end_time),
-        )
+        start = self.start_time if isinstance(self.start_time, datetime) else model.time
+        interval = self.interval
+        if not isinstance(interval, timedelta):
+            interval = interval * model.step_duration
+        return replace(self, start_time=start, interval=interval)
 
     def find_due_times(
         self,
@@ -129,7 +124,9 @@ class RecordingPolicy:
             The due grid times, in order. With ``repeat_unchanged=False``, at most
             the first of them.
         """
-        tolerance = _TIME_TOLERANCE
+        tolerance = (
+            timedelta(0) if isinstance(self.start_time, datetime) else _TIME_TOLERANCE
+        )
 
         # the first grid index at or after current_time, within the tolerance
         index = max(
@@ -161,6 +158,8 @@ class RecordingPolicy:
         Rounded to 12 decimals, so that, for example, the grid time with index 3
         and interval 0.1 is 0.3 rather than 0.30000000000000004.
         """
+        if isinstance(self.start_time, datetime):
+            return self.start_time + index * self.interval
         return round(float(self.start_time + index * self.interval), 12)
 
     def _align_time(self, time: float) -> float:
@@ -170,6 +169,8 @@ class RecordingPolicy:
         ``collect()`` at, say, 0.30000000000000004 has the same time as the grid
         time 0.3, and replaces it or is replaced by it.
         """
+        if isinstance(time, datetime):
+            return time
         index = max(0, self._find_index(time))
         grid_time = self._find_time(index)
         if abs(grid_time - time) <= _TIME_TOLERANCE:

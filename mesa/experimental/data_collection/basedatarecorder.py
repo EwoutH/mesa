@@ -35,7 +35,7 @@ import pandas as pd
 import pyarrow as pa
 
 from mesa.experimental.data_collection.recording_policy import RecordingPolicy
-from mesa.experimental.data_collection.snapshot import TIME_FIELD, Snapshot
+from mesa.experimental.data_collection.snapshot import Snapshot
 from mesa.experimental.mesa_signals import ModelSignals, ObservableSignals
 
 if TYPE_CHECKING:
@@ -417,7 +417,7 @@ class BaseDataRecorder(ABC):
         """
         if not snapshots:
             dataset = self.registry.datasets[name]
-            schema = dataset.schema.insert(0, TIME_FIELD)
+            schema = dataset.schema.insert(0, dataset.time_field)
             return pa.Table.from_batches([], schema=schema).to_pandas()
         return _concat_snapshots(snapshots).to_pandas()
 

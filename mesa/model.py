@@ -10,7 +10,6 @@ import copy
 import random
 import warnings
 from collections.abc import Callable
-from dataclasses import replace
 from datetime import datetime, timedelta
 from typing import Any, ClassVar
 
@@ -127,8 +126,8 @@ class Model[A: Agent, S: Scenario](HasEmitters):
         *args: Any,
         rng: RNGLike | SeedLike | None = None,
         scenario: S | type[S] = Scenario,
-        start_date: datetime | None = None,
-        time_unit: timedelta | None = None,
+        start_time: float | datetime = 0.0,
+        step_duration: float | timedelta = 1.0,
         **kwargs: Any,
     ) -> None:
         """Create a new model.
@@ -148,8 +147,9 @@ class Model[A: Agent, S: Scenario](HasEmitters):
             scenario: A Scenario instance or subclass to use for this model. If a class
                 is passed it is instantiated with rng. If an instance is passed, rng
                 must not be set.
-            start_date: the date that model.time 0 stands for. Requires time_unit.
-            time_unit: the duration of one unit of model.time. Requires start_date.
+            start_time: the time the model starts at, a number or a datetime.
+            step_duration: the time between steps, a timedelta if start_time is
+                a datetime.
             kwargs: keyword arguments to pass onto super
 
         Notes:
@@ -164,11 +164,8 @@ class Model[A: Agent, S: Scenario](HasEmitters):
         # number of events run so far, so a recorder can tell whether anything
         # happened between two recordings
         self._events_run: int = 0
-        if (start_date is None) != (time_unit is None):
-            raise ValueError("Pass both start_date and time_unit, or neither.")
-        self.start_date = start_date
-        self.time_unit = time_unit
-        self._time: float = 0.0  # the value of time, set directly to send no signal
+        self.step_duration = step_duration
+        self._time = start_time  # the value of time, set directly to send no signal
         self.agent_id_counter: int = 1
 
         # Event list for event-based execution
@@ -192,7 +189,7 @@ class Model[A: Agent, S: Scenario](HasEmitters):
         self._default_schedule: EventGenerator = EventGenerator(
             self,
             self._user_step,
-            Schedule(interval=1.0, start=1.0),
+            Schedule(interval=step_duration, start=start_time + step_duration),
             priority=Priority.HIGH,
         )._start()
         self.step = self._wrapped_step
@@ -216,7 +213,7 @@ class Model[A: Agent, S: Scenario](HasEmitters):
         Raises:
             RuntimeError: If the model has been stopped.
         """
-        self._advance_time(self.time + 1)
+        self._advance_time(self.time + self.step_duration)
 
     def _advance_time(self, until: float) -> None:
         """Advance time to the given point, processing events along the way.
@@ -300,28 +297,12 @@ class Model[A: Agent, S: Scenario](HasEmitters):
 
         self._set_time(until)
 
-    @property
-    def date(self) -> datetime:
-        """The date and time that model.time stands for."""
-        if self.start_date is None:
-            raise AttributeError("Pass start_date and time_unit to use dates.")
-        micros = self._time * (self.time_unit / timedelta(microseconds=1))
-        return self.start_date + timedelta(microseconds=round(micros))
-
-    def _to_time(self, value):
-        """Convert a datetime or timedelta to model time; pass numbers through."""
-        if isinstance(value, datetime | timedelta):
-            if self.start_date is None:
-                raise TypeError("Pass start_date and time_unit to use dates.")
-            if isinstance(value, datetime):
-                value = value - self.start_date
-            return value / self.time_unit
-        return value
-
     def _set_time(self, time: float) -> None:
         """Move the clock to the given time and signal the change."""
         # Model.time refuses assignment, so set it the way Observable does
-        Observable.__set__(Model.time, self, float(time))
+        Observable.__set__(
+            Model.time, self, time if isinstance(time, datetime) else float(time)
+        )
 
     @property
     def agents(self) -> _HardKeyAgentSet[A]:
@@ -528,7 +509,6 @@ class Model[A: Agent, S: Scenario](HasEmitters):
         if (at is None) == (after is None):
             raise ValueError("Specify exactly one of 'at' or 'after'")
 
-        at, after = self._to_time(at), self._to_time(after)
         time = at if at is not None else self.time + after
 
         # Enforce monotonic time progression
@@ -585,12 +565,6 @@ class Model[A: Agent, S: Scenario](HasEmitters):
         if function is None:
             raise ValueError("function must be alive at Event creation.")
 
-        schedule = replace(
-            schedule,
-            interval=self._to_time(schedule.interval),
-            start=self._to_time(schedule.start),
-            end=self._to_time(schedule.end),
-        )
         generator = EventGenerator(
             self,
             function,
@@ -613,7 +587,7 @@ class Model[A: Agent, S: Scenario](HasEmitters):
             ValueError: If duration or resulting target time is not finite.
             RuntimeError: If the model has been stopped.
         """
-        self._advance_time(self.time + self._to_time(duration))
+        self._advance_time(self.time + duration)
 
     def run_until(self, end_time: float | int) -> None:
         """Run the model until the specified time.
@@ -630,7 +604,6 @@ class Model[A: Agent, S: Scenario](HasEmitters):
         If model.time is larger than end_time, the method returns directly.
 
         """
-        end_time = self._to_time(end_time)
         if self.time > end_time:
             warnings.warn(
                 f"end_time {end_time} is earlier than current time {self.time}",

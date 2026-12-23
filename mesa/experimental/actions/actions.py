@@ -63,6 +63,7 @@ import copy
 import math
 import warnings
 from collections.abc import Callable, Iterable
+from datetime import timedelta
 from enum import IntEnum, auto
 from typing import TYPE_CHECKING
 from weakref import WeakValueDictionary
@@ -484,7 +485,9 @@ class Action:
 
         now = self.model.time
         self._start_time = now
-        self._deadline = now + self.duration * (1.0 - self._progress)
+        self._deadline = (
+            now + self.duration * (1.0 - self._progress) if self.duration else now
+        )
         self._state = ActionState.ACTIVE
         self._attempts += 1
         self.agent._current_action = self
@@ -590,7 +593,10 @@ class Action:
             if callable(self._duration_spec)
             else self._duration_spec
         )
-        duration = self.model._to_time(duration)
+        if isinstance(duration, timedelta):
+            if duration < timedelta(0):
+                raise ValueError(f"Action duration must be >= 0, got {duration}.")
+            return duration
         if not (math.isfinite(duration) and duration >= 0):
             raise ValueError(
                 f"Action duration must be finite and >= 0, got {duration}."
@@ -1069,7 +1075,7 @@ class HasActions:
         if self._wake_event is not None:
             return
         self._wake_event = self.model.schedule_event(
-            self._fire_wake, after=0.0, priority=Priority.LOW
+            self._fire_wake, at=self.model.time, priority=Priority.LOW
         )
 
     def _fire_wake(self) -> None:

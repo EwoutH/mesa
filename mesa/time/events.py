@@ -26,7 +26,7 @@ import math
 import warnings
 from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import timedelta
 from enum import IntEnum, auto
 from heapq import heapify, heappop, heappush, nsmallest
 from typing import TYPE_CHECKING, Any
@@ -255,7 +255,7 @@ class Schedule:
 
     def __post_init__(self):
         """Validate schedule parameters."""
-        if not callable(self.interval) and not isinstance(self.interval, timedelta):
+        if not callable(self.interval):
             _check_interval(self.interval)
 
         if self.count is not None and self.count <= 0:
@@ -263,10 +263,10 @@ class Schedule:
                 f"Schedule count must be > 0 if provided, got {self.count}"
             )
 
-        if self.end is not None and not isinstance(self.end, datetime):
+        if self.end is not None:
             check_time(self.end, "end", allow_inf=True)
 
-        if self.start is not None and not isinstance(self.start, datetime):
+        if self.start is not None:
             check_time(self.start, "start")
 
         if self.start is not None and self.end is not None and self.start > self.end:
@@ -277,6 +277,10 @@ class Schedule:
 
 def _check_interval(interval: float | int) -> None:
     """Raise ValueError unless the interval is finite and > 0."""
+    if isinstance(interval, timedelta):
+        if interval <= timedelta(0):
+            raise ValueError(f"Schedule interval must be > 0, got {interval}")
+        return
     if not (math.isfinite(interval) and interval > 0):
         raise ValueError(f"Schedule interval must be finite and > 0, got {interval}")
 
@@ -400,7 +404,7 @@ class EventGenerator:
     def _get_interval(self) -> float | int:
         """Get the next interval value."""
         if callable(self.schedule.interval):
-            interval = self.model._to_time(self.schedule.interval(self.model))
+            interval = self.schedule.interval(self.model)
             _check_interval(interval)
             return interval
         return self.schedule.interval

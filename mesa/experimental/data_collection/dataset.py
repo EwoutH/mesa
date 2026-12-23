@@ -7,6 +7,7 @@ import operator
 from collections import Counter
 from collections.abc import Mapping
 from contextlib import suppress
+from datetime import datetime
 from typing import TYPE_CHECKING, Any, ClassVar, Protocol, runtime_checkable
 
 import numpy as np
@@ -185,6 +186,14 @@ class BaseDataSet(abc.ABC):
         fastest for its data.
         """
 
+    @property
+    def time_field(self):
+        """The time column, a timestamp for a model that runs on dates."""
+        model = getattr(self, "model", None)
+        if isinstance(getattr(model, "time", None), datetime):
+            return pa.field("time", pa.timestamp("us"))
+        return TIME_FIELD
+
     def _build_snapshot(self, time: float, columns: dict[str, Any]) -> Snapshot:
         """Turn the collected columns into a snapshot, checking them against the schema.
 
@@ -193,9 +202,11 @@ class BaseDataSet(abc.ABC):
         """
         arrays, schema = self._convert_columns(columns, f"at time {time}")
         snapshot_schema = (
-            self._snapshot_schema if schema is None else schema.insert(0, TIME_FIELD)
+            self._snapshot_schema
+            if schema is None
+            else schema.insert(0, self.time_field)
         )
-        times = pa.array(np.full(len(arrays[0]), time, dtype=np.float64))
+        times = pa.array([time] * len(arrays[0]), type=self.time_field.type)
         try:
             snapshot = pa.RecordBatch.from_arrays(
                 [times, *arrays], schema=snapshot_schema
@@ -301,7 +312,7 @@ class BaseDataSet(abc.ABC):
             if not had_type and not pa.types.is_null(field.type):
                 self._type_origins[field.name] = origin
         self._schema = schema
-        self._snapshot_schema = schema.insert(0, TIME_FIELD)
+        self._snapshot_schema = schema.insert(0, self.time_field)
         self._fields = list(zip(schema.names, schema.types))
         self._column_names = frozenset(schema.names)
 

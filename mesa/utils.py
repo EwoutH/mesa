@@ -22,6 +22,7 @@ import sys
 import types
 from collections.abc import Callable, Sequence
 from copy import deepcopy
+from datetime import datetime, timedelta
 from functools import partial
 from types import MethodType
 from typing import Any
@@ -81,6 +82,8 @@ def check_time(
     value: float | int, name: str = "time", *, allow_inf: bool = False
 ) -> None:
     """Raise ValueError if value is NaN, or infinite unless allow_inf is True."""
+    if isinstance(value, datetime | timedelta):
+        return
     if math.isnan(value) or (not allow_inf and math.isinf(value)):
         raise ValueError(f"{name} must be a finite number, got {value}")
 
