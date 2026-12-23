@@ -590,6 +590,7 @@ class Action:
             if callable(self._duration_spec)
             else self._duration_spec
         )
+        duration = self.model._to_time(duration)
         if not (math.isfinite(duration) and duration >= 0):
             raise ValueError(
                 f"Action duration must be finite and >= 0, got {duration}."

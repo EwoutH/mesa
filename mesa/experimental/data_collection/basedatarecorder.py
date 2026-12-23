@@ -117,7 +117,7 @@ class BaseDataRecorder(ABC):
 
         recordings: dict[str, _Recording] = {}
         for name, value in (config or {}).items():
-            recordings[name] = _Recording(_to_policy(value))
+            recordings[name] = _Recording(_to_policy(value).resolve(model))
 
         # Check every dataset before any storage is created for it.
         self._recordings: dict[str, _Recording] = {}
@@ -366,7 +366,7 @@ class BaseDataRecorder(ABC):
         name = dataset.name
         self._check_dataset(dataset)
 
-        self._recordings[name] = _Recording(_to_policy(policy))
+        self._recordings[name] = _Recording(_to_policy(policy).resolve(self.model))
         self._initialize_dataset_storage(name, dataset)
 
     def _check_dataset(self, dataset: DataSet) -> None:

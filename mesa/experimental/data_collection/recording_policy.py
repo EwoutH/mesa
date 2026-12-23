@@ -19,7 +19,8 @@ recorder, not by the policy.
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from datetime import datetime, timedelta
 
 from mesa.utils import check_time
 
@@ -69,6 +70,8 @@ class RecordingPolicy:
 
     def __post_init__(self):
         """Check the policy."""
+        if self._uses_dates():
+            return  # checked by resolve(), once the model is known
         check_time(self.interval, "interval")
         check_time(self.start_time, "start_time")
         if self.end_time is not None:
@@ -81,6 +84,23 @@ class RecordingPolicy:
             raise ValueError(
                 f"end_time ({self.end_time}) must be > start_time ({self.start_time})"
             )
+
+    def _uses_dates(self):
+        return any(
+            isinstance(v, datetime | timedelta)
+            for v in (self.interval, self.start_time, self.end_time)
+        )
+
+    def resolve(self, model):
+        """Return this policy with dates converted to model time."""
+        if not self._uses_dates():
+            return self
+        return replace(
+            self,
+            interval=model._to_time(self.interval),
+            start_time=model._to_time(self.start_time),
+            end_time=model._to_time(self.end_time),
+        )
 
     def find_due_times(
         self,
