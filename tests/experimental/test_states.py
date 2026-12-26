@@ -337,3 +337,71 @@ def test_validation(model):
         sheep.energy.when_below(math.nan, sheep.on_hungry)
     model.run_for(100)
     assert sheep.fired == [(80, 20)]
+
+
+class Ball(Agent):
+    """Drops a height under gravity and records each bounce off the ground."""
+
+    def __init__(self, model, height, bounces=3):
+        """Start at a height, at rest, with a number of bounces to record."""
+        super().__init__(model)
+        self.left = bounces
+        self.bounces = []
+        self.height = BallHeight(self, height)
+        self.height.when_below(0, self.bounce)
+
+    def bounce(self):
+        """Record the time, height and speed, then send the ball back up."""
+        speed = self.height.rate
+        self.bounces.append((self.model.time, self.height.value, speed))
+        self.left -= 1
+        if self.left:
+            self.height.rate = -speed
+
+
+class BallHeight(ContinuousState):
+    """A height that falls under gravity, with the velocity in rate."""
+
+    def __init__(self, owner, height, velocity=0, gravity=9.81):
+        """Start at a height with a velocity and a gravity."""
+        self.gravity = gravity
+        super().__init__(owner, height, rate=velocity)
+
+    def _value_at(self, time):
+        """Return the height at a time, if nothing else changes."""
+        delay = time - self._since
+        return self._value + self._rate * delay - self.gravity * delay**2 / 2
+
+    def _rate_at(self, time):
+        """Return the velocity at a time, if nothing else changes."""
+        return self._rate - self.gravity * (time - self._since)
+
+    def _delay_to(self, limit, *, rising):
+        """Return when the height next rises or falls to the limit."""
+        fall, speed, gravity = self._value - limit, self._rate, self.gravity
+        discriminant = speed**2 + 2 * gravity * fall
+        if discriminant < 0:
+            return math.inf
+        root = math.sqrt(discriminant)
+        delays = [
+            delay
+            for delay in ((speed + root) / gravity, (speed - root) / gravity)
+            if delay > 0 and (speed - gravity * delay < 0) != rising
+        ]
+        return min(delays) if delays else math.inf
+
+
+def test_a_second_equation(model):
+    """A height that follows gravity bounces at the times the closed form gives."""
+    ball = Ball(model, height=10)
+    model.run_for(8)
+    landing = math.sqrt(2 * 10 / 9.81)
+    assert [time for time, _, _ in ball.bounces] == pytest.approx(
+        [landing, 3 * landing, 5 * landing], abs=1e-6
+    )
+    assert [height for _, height, _ in ball.bounces] == pytest.approx(
+        [0, 0, 0], abs=1e-6
+    )
+    assert [speed for _, _, speed in ball.bounces] == pytest.approx(
+        [-math.sqrt(2 * 9.81 * 10)] * 3, abs=1e-3
+    )
