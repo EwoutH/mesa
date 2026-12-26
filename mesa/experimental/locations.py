@@ -34,7 +34,7 @@ from __future__ import annotations
 
 import warnings
 from operator import attrgetter
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 import numpy as np
 
@@ -195,7 +195,8 @@ def _resolve(agent: Agent, followers, point, pending=()) -> list:
     targets = list(pending)
     for follower in followers:
         if state.get(follower._key) is None:
-            follower._check_alignment(agent)
+            if follower._key not in state:  # else it was checked, but is outside
+                follower._check_alignment(agent)
             _check_unique(
                 agent,
                 follower.name,
@@ -206,6 +207,9 @@ def _resolve(agent: Agent, followers, point, pending=()) -> list:
         try:
             cell = follower._resolve(agent, point)
         except ValueError as e:
+            if follower.outside == "leave":
+                targets.append((follower, None))
+                continue
             raise ValueError(
                 f"{type(agent).__name__}.{follower.name} follows "
                 f"{follower._primary(agent).name}, but model.{follower.space_name} has no "
@@ -222,7 +226,7 @@ def _enter(agent: Agent, targets) -> None:
     try:
         for location, cell in targets:
             old = state.get(location._key)
-            if cell is not old:
+            if cell is not old and cell is not None:
                 cell.add_agent(agent)
                 entered.append(cell)
     except Exception:
@@ -236,15 +240,20 @@ def _commit(agent: Agent, targets) -> None:
     state = agent.__dict__
     for location, cell in targets:
         old = state.get(location._key)
-        if cell is not old:
-            if old is not None:
-                old.remove_agent(agent)
-            state[location._key] = cell
+        if cell is not old and old is not None:
+            old.remove_agent(agent)
+        state[location._key] = cell
 
 
 # The kinds of primary and follower space that are known to line up
 _SUPPORTED = frozenset(
-    {("point", "grid"), ("point", "hex"), ("point", "voronoi"), ("grid", "grid")}
+    {
+        ("point", "grid"),
+        ("point", "hex"),
+        ("point", "voronoi"),
+        ("point", "region"),
+        ("grid", "grid"),
+    }
 )
 
 
@@ -258,7 +267,7 @@ def _kind(space) -> str:
         return "grid"
     if isinstance(space, VoronoiGrid):
         return "voronoi"
-    return type(space).__name__
+    return getattr(space, "_mesa_kind", type(space).__name__)
 
 
 def _bounds(space) -> list[tuple[float, float]] | None:
@@ -309,7 +318,11 @@ class CellLocation(_Location):
             Voronoi cells can follow a point, and a grid cell a grid cell no
             larger than itself. A Network can't take part (``TypeError``), other
             pairs warn, and spaces that wrap in different places raise
-            ``ValueError`` on the first move.
+            ``ValueError`` on the first move. So do spaces with a different ``crs``.
+        outside: what a follower does when the other location moves to a point
+            where ``space`` has no cell, such as a gap between regions. ``"raise"``
+            refuses the move, and ``"leave"`` lets the agent leave ``space``, so
+            that this location is None until it moves to a cell again.
 
     Notes:
         Without ``follows``, this is what ``CellAgent.cell`` does, under a name of
@@ -320,6 +333,21 @@ class CellLocation(_Location):
         without placing the agent in it, such as a home it returns to, store the
         cell in a plain attribute.
     """
+
+    def __init__(
+        self,
+        space: str,
+        *,
+        follows: _Location | property | None = None,
+        outside: Literal["raise", "leave"] = "raise",
+    ):
+        """Create a cell location."""
+        super().__init__(space, follows=follows)
+        if outside not in ("raise", "leave"):
+            raise ValueError(f"outside must be 'raise' or 'leave', got {outside!r}.")
+        if outside == "leave" and follows is None:
+            raise ValueError("outside only applies to a location that follows another.")
+        self.outside = outside
 
     def _property(self) -> property:
         key = self._key
@@ -443,6 +471,19 @@ class CellLocation(_Location):
                 "Network can't follow or be followed: a point is not on a node, and "
                 "a node's position is only where it is drawn."
             )
+        crs, outer_crs = space.crs, getattr(outer, "crs", None)
+        if (
+            crs is not outer_crs
+            and crs is not None
+            and outer_crs is not None
+            and crs != outer_crs
+        ):
+            raise ValueError(
+                f"{type(agent).__name__}.{self.name} follows {primary.name}, but "
+                f"model.{self.space_name} and model.{primary.space_name} have a "
+                "different coordinate reference system (crs). Reproject the data of "
+                "one of them when you load it."
+            )
         if pair not in _SUPPORTED:
             warnings.warn(
                 f"{type(agent).__name__}.{self.name}: a {type(space).__name__} "
@@ -473,14 +514,27 @@ class CellLocation(_Location):
             )
         torus = getattr(space, "torus", False)
         outer_torus = getattr(outer, "torus", False)
-        if not (torus or outer_torus):
+        if not (torus or outer_torus or self.outside == "leave"):
             return
         bounds, outer_bounds = _bounds(space), _bounds(outer)
         if bounds is None or outer_bounds is None:
             return
         axes = list(zip(bounds, outer_bounds, strict=True))
-        # bounds is not None, so space is a grid with a cell size
-        tolerance = 1e-9 * min(space._mapping[1])
+        if self.outside == "leave" and any(
+            high < outer_low or low > outer_high
+            for (low, high), (outer_low, outer_high) in axes
+        ):
+            # Every agent would be outside, without any error
+            raise ValueError(
+                f"{type(agent).__name__}.{self.name} follows {primary.name}, but "
+                f"model.{self.space_name} and model.{primary.space_name} don't "
+                "overlap. Their coordinates probably have a different unit or "
+                "coordinate reference system."
+            )
+        if not (torus or outer_torus):
+            return
+        cell_size = space._mapping[1] if isinstance(space, Grid) else (1,)
+        tolerance = 1e-9 * min(cell_size)
         where = (
             f"{type(agent).__name__}.{self.name} follows {primary.name}, but "
             f"model.{self.space_name}"
