@@ -47,10 +47,16 @@ dynamic = ["version"]
 [project.optional-dependencies]
 # User collections
 rec = ["mesa[network,viz]"]
-all = ["mesa[network,viz,dev,examples,docs]"]
+all = ["mesa[network,viz,geo,dev,examples,docs]"]
 # Core dependencies
 network = [
   "networkx",
+]
+# Rasters are read from an open rasterio dataset, so rasterio is up to the user
+geo = [
+  "geopandas",
+  "networkx",
+  "shapely>=2.1",
 ]
 viz = [
   "matplotlib",
@@ -62,7 +68,8 @@ viz = [
 ]
 # Dev and CI stuff
 dev = [
-  "mesa[rec]",
+  "mesa[rec,geo]",
+  "rasterio",  # to test rasters
   "ruff",
   "pytest",
   "pytest-cov",

@@ -1,0 +1,327 @@
+"""Tests for geographic data in Mesa's spaces."""
+
+import copy
+import pickle
+import random
+
+import numpy as np
+import pytest
+
+shapely = pytest.importorskip("shapely")
+gpd = pytest.importorskip("geopandas")
+
+from shapely import LineString, Point, box  # noqa: E402
+
+from mesa import Agent, Model  # noqa: E402
+from mesa.exceptions import SpaceException  # noqa: E402
+from mesa.experimental.continuous_space import ContinuousSpace  # noqa: E402
+from mesa.experimental.geo import (  # noqa: E402
+    Raster,
+    RegionSpace,
+    road_graph,
+)
+from mesa.experimental.locations import CellLocation, ContinuousLocation  # noqa: E402
+
+RD = "EPSG:28992"
+# Two that share a border, and one apart from them
+POLYGONS = [box(0, 0, 40, 100), box(40, 0, 100, 50), box(60, 60, 90, 90)]
+
+
+class City(Model):
+    """A model with points and regions in one area."""
+
+    def __init__(self, crs=RD, bounds=((0, 100), (0, 100)), torus=False):
+        """Create the spaces, with the CRS and bounds of the points."""
+        super().__init__(rng=1)
+        self.city = ContinuousSpace(bounds, torus=torus, crs=crs, random=self.random)
+        gdf = gpd.GeoDataFrame({"people": [1.0, 2.0, 3.0]}, geometry=POLYGONS, crs=RD)
+        self.districts = RegionSpace.from_geodataframe(
+            gdf, ["people"], random=self.random
+        )
+
+
+class Person(Agent):
+    """An agent that can walk out of all districts."""
+
+    position = ContinuousLocation("city")
+    district = CellLocation("districts", follows=position, outside="leave")
+
+
+class Resident(Agent):
+    """An agent that has to stay in a district."""
+
+    position = ContinuousLocation("city")
+    district = CellLocation("districts", follows=position)
+
+
+def test_follower_leaves_and_returns():
+    """An agent in a gap has no district, and gets one again when it returns."""
+    model = City()
+    a, b, c = model.districts
+    person = Person(model)
+    person.position = (10, 10)
+    assert person.district is a
+    assert person in a.agents
+    person.position = (50, 95)
+    assert person.district is None
+    assert not a.agents
+    person.position = (70, 70)
+    assert person.district is c
+    person.district = b
+    assert b.geometry.contains(Point(person.position))
+    person.remove()
+    assert not b.agents
+
+
+def test_return_checks_other_locations():
+    """An agent that is outside can't return to a space where it got another cell."""
+
+    class Commuter(Person):
+        work = CellLocation("districts")
+
+    model = City()
+    commuter = Commuter(model)
+    commuter.position = (50, 95)
+    commuter.work = model.districts[0]
+    with pytest.raises(ValueError, match="already has work"):
+        commuter.position = (10, 10)
+    assert commuter.position.tolist() == [50, 95]
+
+
+def test_follower_refuses_by_default():
+    """Without outside="leave", a move into a gap raises and changes nothing."""
+    model = City()
+    resident = Resident(model)
+    resident.position = (10, 10)
+    with pytest.raises(ValueError, match="no cell"):
+        resident.position = (50, 95)
+    assert resident.position.tolist() == [10, 10]
+    assert resident.district is model.districts[0]
+
+
+def test_outside_is_checked():
+    """A wrong value, or a location that follows nothing, raises."""
+    with pytest.raises(ValueError, match="'raise' or 'leave'"):
+        CellLocation("a", follows=ContinuousLocation("b"), outside="ignore")
+    with pytest.raises(ValueError, match="follows another"):
+        CellLocation("a", outside="leave")
+
+
+def test_crs_must_match():
+    """Spaces in another CRS can't be combined, however the CRS is written."""
+    with pytest.raises(ValueError, match="different coordinate reference system"):
+        Person(City(crs="EPSG:4326")).position = (10, 10)
+    Person(City(crs=None)).position = (10, 10)
+
+
+def test_no_overlap_raises():
+    """A wrong CRS label that puts all agents outside is noticed."""
+    model = City(bounds=((481358, 491438), (10015305, 10025385)))
+    with pytest.raises(ValueError, match="don't overlap"):
+        Person(model).position = (485000, 10020000)
+
+
+def test_torus():
+    """A torus wraps a point before its region is looked up."""
+    person = Person(City(torus=True))
+    person.position = (110, 10)
+    assert person.position.tolist() == [10, 10]
+    assert person.district is person.model.districts[0]
+
+
+def test_random_moves_match_brute_force():
+    """Regions and their agents stay right over many moves."""
+    model, rng = City(), random.Random(3)
+    people = [Person(model) for _ in range(20)]
+    for _ in range(2000):
+        person = rng.choice(people)
+        person.position = (rng.uniform(0, 100), rng.uniform(0, 100))
+        point = Point(person.position)
+        expected = [c for c in model.districts if c.geometry.intersects(point)]
+        assert person.district is (expected[0] if expected else None)
+    for cell in model.districts:
+        assert set(cell.agents) == {p for p in people if p.district is cell}
+
+
+def test_region_neighbors():
+    """Outlines that meet make neighbors, a region away from the border doesn't."""
+    ring = box(0, 0, 10, 10) - box(3, 3, 6, 6)
+    enclave, inside = box(3, 3, 6, 6), box(1, 1, 2, 2)
+    corner = box(10, 10, 20, 20)
+    a, b, c, d = RegionSpace([ring, enclave, inside, corner], random=random.Random(1))
+    assert list(a.neighborhood) == [b, d]
+    assert list(b.neighborhood) == [a]
+    assert not list(c.neighborhood)
+
+
+def test_region_layers_and_export():
+    """Columns are layers that cells write to, and that go back to a GeoDataFrame."""
+    districts = City().districts
+    districts[0].people += 5
+    assert districts.people.tolist() == [6, 2, 3]
+    gdf = districts.to_geodataframe()
+    assert gdf.people.tolist() == [6, 2, 3]
+    assert gdf.crs == RD
+    assert gdf.geometry.tolist() == POLYGONS
+
+
+def test_region_queries():
+    """Cells are found by geometry, and random points lie in their cell."""
+    districts = City().districts
+    assert districts.find_intersecting_cells(LineString([(0, 70), (70, 70)])) == [
+        districts[0],
+        districts[2],
+    ]
+    for _ in range(100):
+        assert districts[2].geometry.intersects(
+            Point(districts.random_point(districts[2]))
+        )
+
+
+@pytest.mark.parametrize(
+    ("geometries", "message"),
+    [
+        ([], "at least one"),
+        ([Point(0, 0)], "must be polygons"),
+        ([shapely.Polygon()], "must be polygons"),
+        ([None], "must be polygons"),
+        ([shapely.Polygon([(0, 0), (1, 1), (1, 0), (0, 1)])], "invalid polygons"),
+    ],
+)
+def test_region_bad_geometries(geometries, message):
+    """Geometries that would give wrong results later are refused."""
+    with pytest.raises(ValueError, match=message):
+        RegionSpace(geometries, random=random.Random(1))
+
+
+def test_regions_are_fixed():
+    """Cells can't be added or removed."""
+    districts = City().districts
+    with pytest.raises(SpaceException):
+        districts.add_cell(districts[0])
+    with pytest.raises(SpaceException):
+        districts.remove_cell(districts[0])
+
+
+@pytest.mark.parametrize(
+    "duplicate",
+    [copy.deepcopy, lambda m: pickle.loads(pickle.dumps(m))],  # noqa: S301
+)
+def test_copy(duplicate):
+    """A copied model has regions and agents of its own."""
+    model = City()
+    Person(model).position = (10, 10)
+    other = duplicate(model)
+    person = next(iter(other.agents_by_type[Person]))
+    person.position = (70, 70)
+    assert person.district is other.districts[2]
+    other.districts[2].people = 9
+    assert not model.districts[2].agents
+    assert model.districts[2].people == 3
+
+
+@pytest.fixture
+def dataset():
+    """An open rasterio dataset of 3 by 4 with a missing value in the last cell."""
+    pytest.importorskip("rasterio")
+    from rasterio.io import MemoryFile  # noqa: PLC0415
+    from rasterio.transform import from_origin  # noqa: PLC0415
+
+    values = np.arange(12, dtype="float32").reshape(3, 4)
+    values[2, 3] = -9999
+    with MemoryFile() as file:
+        with file.open(
+            driver="GTiff",
+            height=3,
+            width=4,
+            count=1,
+            dtype="float32",
+            crs=RD,
+            nodata=-9999,
+            transform=from_origin(100, 250, 10, 20),
+        ) as writer:
+            writer.write(values, 1)
+        with file.open() as reader:
+            yield reader
+
+
+def test_raster_matches_rasterio(dataset):
+    """A raster and its grid have the values and positions that rasterio gives."""
+    raster = Raster.from_dataset(dataset, "elevation")
+    rng = np.random.default_rng(0)
+    points = rng.uniform(*raster.dimensions.T, (500, 2))
+    expected = np.array([v[0] for v in dataset.sample(points)])
+    expected[expected == -9999] = np.nan
+    np.testing.assert_array_equal(raster.sample("elevation", points), expected)
+
+    grid = raster.to_grid(random=random.Random(1))
+    for point, value in zip(points, expected, strict=True):
+        np.testing.assert_equal(grid.find_nearest_cell(point).elevation, value)
+    for cell in grid:
+        x, y = cell.coordinate
+        np.testing.assert_allclose(cell.position, dataset.xy(2 - y, x))
+    grid[0, 0].elevation = 99
+    assert raster["elevation"][0, 0] == 99
+
+
+def test_raster_edges(dataset):
+    """The upper edge belongs to the last cell, and other points outside raise."""
+    raster = Raster.from_dataset(dataset, "elevation")
+    assert raster.sample("elevation", (140, 250)) == 3
+    for point in ((99.9, 200), (140.1, 200), (np.nan, 200)):
+        with pytest.raises(ValueError, match="outside the raster"):
+            raster.sample("elevation", point)
+
+
+def test_raster_arguments(dataset):
+    """Wrong names, a contradicting CRS and wrong arrays raise."""
+    with pytest.raises(ValueError, match="2 names for 1 bands"):
+        Raster.from_dataset(dataset, "a", "b")
+    with pytest.raises(ValueError, match="doesn't reproject"):
+        Raster.from_dataset(dataset, "a", crs="EPSG:4326")
+    with pytest.raises(ValueError, match="same shape"):
+        Raster({"a": np.zeros((2, 2)), "b": np.zeros((3, 2))})
+
+
+def test_raster_grid_follows_point(dataset):
+    """The CRS of rasterio, pyproj and text can be compared with each other."""
+
+    class Drop(Agent):
+        position = ContinuousLocation("area")
+        cell = CellLocation("grid", follows=position)
+
+    raster = Raster.from_dataset(dataset, "elevation")
+    for crs in (RD, gpd.GeoSeries(crs=RD).crs, raster.crs):
+        model = Model(rng=1)
+        model.grid = raster.to_grid(random=model.random)
+        model.area = ContinuousSpace(raster.dimensions, crs=crs, random=model.random)
+        drop = Drop(model)
+        drop.position = (125, 240)
+        assert drop.cell.coordinate == (2, 2)
+    model.area = ContinuousSpace(
+        raster.dimensions, crs="EPSG:4326", random=model.random
+    )
+    with pytest.raises(ValueError, match="different coordinate"):
+        Drop(model).position = (125, 240)
+
+
+def test_road_graph():
+    """Roads connect where they cross, and the shortest of two parallel ones is kept."""
+    nx = pytest.importorskip("networkx")
+    from mesa.discrete_space import Network  # noqa: PLC0415
+
+    main = LineString([(0, 0), (10, 0)])
+    side = LineString([(5, -5), (5, 5)])
+    detour = LineString([(5, 5), (8, 8), (10, 0)])
+    direct = LineString([(5, 5), (10, 0)])
+    apart = LineString([(50, 50), (60, 60)])
+    graph = road_graph([main, side, detour, direct, apart])
+    assert set(graph) == {(0, 0), (5, 0), (10, 0), (5, -5), (5, 5)}
+    assert graph.edges[(5, 5), (10, 0)]["line"].equals(direct)
+    route = nx.shortest_path_length(graph, (0, 0), (5, 5), weight="length")
+    assert route == pytest.approx(10)
+
+    roads = Network(graph, layout={n: n for n in graph}, random=random.Random(1))
+    assert roads.find_nearest_cell((9, 1)).node_id == (10, 0)
+    with pytest.raises(ValueError, match="no roads"):
+        road_graph([])
